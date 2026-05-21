@@ -1,0 +1,7 @@
+.build/
+xtool/*.app
+xtool/.xtool-tmp/
+*.o
+*.d
+*.swp
+.DS_Store
