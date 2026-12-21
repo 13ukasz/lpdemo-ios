@@ -1,41 +1,37 @@
-# lpdemo-ios
+# LPDemo for iOS
 
-iOS PoC app for downloading sensor data from an nRF52840-based board over BLE.
+iOS app for controlling a low-power nRF52840 sensor board over Bluetooth LE and downloading the data it records.
 
-## What it does
+The board logs motion data (accelerometer, gyroscope) and environmental data (temperature, pressure, humidity). The app lets you start and stop recording, check the board's status and battery level, and pull the data to your phone.
 
-1. Scans for a BLE peripheral advertising as `SensorBoard`
-2. Connects and reads the sample count from the Status characteristic
-3. On "Download Data" — sends `START_TRANSFER` and reassembles streamed packets
-4. Displays a preview of received samples and lets you export a CSV file
-5. Optionally clears the device buffer with `CLEAR_BUFFER`
+## Features
 
-## BLE protocol
-
-See [`../low-power-demo/samples/ble_data_transfer/BLE_INTEGRATION_GUIDE.md`](../low-power-demo/samples/ble_data_transfer/BLE_INTEGRATION_GUIDE.md).
+- Find nearby boards and connect to one
+- See the board's status, battery level and how much data is stored
+- Choose which sensors are active and how often they sample
+- Start and stop recording
+- Download recorded data, view it as a chart or table and export it to CSV
+- Erase stored data on the board
 
 ## Requirements
 
-- [xtool](https://xtool.sh) — Xcode replacement for Linux
-- iOS 17+ device
-- nRF52840 DK running the `ble_data_transfer` sample firmware
+- iPhone with iOS 17 or later
+- nRF52840 board running the LPDemo firmware
+- [xtool](https://xtool.sh) to build and install the app (works on Linux, no Xcode needed)
 
-## Build & run
+## Build and run
+
+Connect your iPhone and run:
 
 ```bash
 xtool dev run
 ```
 
-## Project structure
+## Usage
 
-```
-lpdemo-ios/
-├── Package.swift               # SwiftPM package (iOS 17, library target)
-├── xtool.yml                   # xtool config: bundle ID + Bluetooth permission plist
-├── CustomInfo.plist            # NSBluetoothAlwaysUsageDescription
-└── Sources/LPDemo/
-    ├── LPDemoApp.swift         # App entry point
-    ├── BLEManager.swift        # CoreBluetooth logic
-    ├── SensorSample.swift      # Data model, parser, CSV export
-    └── ContentView.swift       # SwiftUI UI
-```
+1. Open the app and tap **Scan**.
+2. Pick your board from the list.
+3. Tap **Configure** to choose sensors and sample rates, then **Apply**.
+4. Tap **Start Capture**, then **Stop Capture** when you're done.
+5. Tap **Transfer IMU Data** or **Transfer ENV Data** to download the recordings.
+6. Open the downloaded data to view it or export it to CSV.
