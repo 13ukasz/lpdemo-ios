@@ -80,20 +80,41 @@ enum BoardState: UInt8, Sendable {
 }
 
 struct BoardStatus: Sendable {
+    static let battUnavailableMv: UInt16 = 0xFFFF
+    static let battUnavailableSoc: UInt8 = 0xFF
+
     var state: BoardState = .idle
     var imuCount: UInt16 = 0
     var envCount: UInt8 = 0
     var activeImuHz: UInt8 = 0
     var activeEnvInterval: UInt8 = 0
+    var battMv: UInt16 = BoardStatus.battUnavailableMv
+    var battSoc: UInt8 = BoardStatus.battUnavailableSoc
+
+    var batteryAvailable: Bool {
+        battMv != BoardStatus.battUnavailableMv && battSoc != BoardStatus.battUnavailableSoc
+    }
+
+    var batteryVoltageString: String {
+        guard batteryAvailable else { return "—" }
+        return String(format: "%.2f V", Double(battMv) / 1000.0)
+    }
+
+    var batterySocString: String {
+        guard batteryAvailable else { return "—" }
+        return "\(battSoc)%"
+    }
 
     static func parse(_ d: Data) -> BoardStatus? {
-        guard d.count >= 6 else { return nil }
+        guard d.count >= 9 else { return nil }
         return BoardStatus(
             state: BoardState(rawValue: d[0]) ?? .idle,
             imuCount: leU16(d, 1),
             envCount: d[3],
             activeImuHz: d[4],
-            activeEnvInterval: d[5]
+            activeEnvInterval: d[5],
+            battMv: leU16(d, 6),
+            battSoc: d[8]
         )
     }
 }

@@ -69,6 +69,7 @@ struct DashboardView: View {
                 Text(ble.boardStatus.state.label)
                     .font(.headline)
                 Spacer()
+                batteryLabel
                 if ble.negotiatedMTU > 0 {
                     Text("MTU \(ble.negotiatedMTU)")
                         .font(.caption)
@@ -87,12 +88,39 @@ struct DashboardView: View {
         }
     }
 
+    private var batteryLabel: some View {
+        let status = ble.boardStatus
+        return HStack(spacing: 4) {
+            Image(systemName: batteryIconName(for: status))
+                .foregroundStyle(batteryColor(for: status))
+            Text(status.batteryAvailable ? "\(status.battSoc)% · \(status.batteryVoltageString)" : "—")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private func batteryIconName(for status: BoardStatus) -> String {
+        guard status.batteryAvailable else { return "battery.0" }
+        switch status.battSoc {
+        case 0..<10:  return "battery.0"
+        case 10..<40: return "battery.25"
+        case 40..<60: return "battery.50"
+        case 60..<90: return "battery.75"
+        default:      return "battery.100"
+        }
+    }
+
+    private func batteryColor(for status: BoardStatus) -> Color {
+        guard status.batteryAvailable else { return .secondary }
+        return status.battSoc < 20 ? .red : .secondary
+    }
+
     private var bufferSection: some View {
         Section("Buffers") {
             HStack {
                 Label("IMU", systemImage: "gyroscope")
                 Spacer()
-                Text("\(ble.boardStatus.imuCount) / 512 samples")
+                Text("\(ble.boardStatus.imuCount) samples")
                     .foregroundStyle(.secondary)
             }
             ProgressView(value: Double(ble.boardStatus.imuCount), total: 512)
@@ -101,7 +129,7 @@ struct DashboardView: View {
             HStack {
                 Label("ENV", systemImage: "thermometer.medium")
                 Spacer()
-                Text("\(ble.boardStatus.envCount) / 64 records")
+                Text("\(ble.boardStatus.envCount) records")
                     .foregroundStyle(.secondary)
             }
             ProgressView(value: Double(ble.boardStatus.envCount), total: 64)
