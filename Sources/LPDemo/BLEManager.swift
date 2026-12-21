@@ -1,228 +1,300 @@
 @preconcurrency import CoreBluetooth
 import Foundation
 
-extension CBUUID {
-    static let sensorService = CBUUID(string: "1234FEF0-1234-1234-1234-123456789012")
-    static let control       = CBUUID(string: "1234FEF1-1234-1234-1234-123456789012")
-    static let status        = CBUUID(string: "1234FEF2-1234-1234-1234-123456789012")
-    static let data          = CBUUID(string: "1234FEF3-1234-1234-1234-123456789012")
-}
-
-enum BLEState {
-    case idle
-    case scanning
-    case connecting
-    case connected
-    case transferring
-    case done
-    case error(String)
-}
-
 @MainActor
 final class BLEManager: NSObject, ObservableObject {
-    @Published var state: BLEState = .idle
-    @Published var btPoweredOn = false
-    @Published var sampleCount = 0
+
+    // MARK: - Published state
+
+    @Published var btAvailable = false
+    @Published var isScanning = false
+    @Published var discoveredDevices: [DiscoveredDevice] = []
+
+    @Published var isConnected = false
+    @Published var boardStatus = BoardStatus()
+    @Published var config = SensorConfig()
+
+    @Published var isTransferring = false
     @Published var transferProgress: Double = 0
-    @Published var receiveBufferCount = 0
-    @Published var expectedByteCount = 0
-    @Published var receivedSamples: [SensorSample] = []
-    @Published var csvData: String? = nil
+    @Published var transferCount: Int = 0       // increments on each EOF
+    @Published var lastTransferType: DataTransferType? = nil
+
+    @Published var imuSamples: [IMUSample] = []
+    @Published var envSamples: [ENVSample] = []
+
+    @Published var errorMessage: String? = nil
+    @Published var negotiatedMTU: Int = 0
+
+    // MARK: - Private
 
     private var central: CBCentralManager!
     private var peripheral: CBPeripheral?
+    private var configChar: CBCharacteristic?
     private var controlChar: CBCharacteristic?
     private var statusChar: CBCharacteristic?
     private var dataChar: CBCharacteristic?
 
-    private var receiveBuffer = Data()
-    private var expectedBytes = 0
+    private var xferType: DataTransferType = .imu
+    private var xferTotalBytes = 0
+    private var xferBuffer = Data()
+
+    // MARK: - Init
 
     override init() {
         super.init()
         central = CBCentralManager(delegate: self, queue: .main)
     }
 
+    // MARK: - Scan
+
     func startScan() {
-        guard btPoweredOn else { return }
-        state = .scanning
-        central.scanForPeripherals(withServices: [.sensorService],
-                                   options: [CBCentralManagerScanOptionAllowDuplicatesKey: false])
+        guard btAvailable else { return }
+        discoveredDevices = []
+        isScanning = true
+        errorMessage = nil
+        central.scanForPeripherals(
+            withServices: [.lpService],
+            options: [CBCentralManagerScanOptionAllowDuplicatesKey: true]
+        )
     }
 
     func stopScan() {
         central.stopScan()
-        state = .idle
+        isScanning = false
+    }
+
+    // MARK: - Connect / Disconnect
+
+    func connect(_ device: DiscoveredDevice) {
+        stopScan()
+        errorMessage = nil
+        peripheral = device.peripheral
+        device.peripheral.delegate = self
+        central.connect(device.peripheral, options: nil)
     }
 
     func disconnect() {
-        if let p = peripheral {
-            central.cancelPeripheralConnection(p)
-        }
+        if let p = peripheral { central.cancelPeripheralConnection(p) }
     }
 
-    func startTransfer() {
-        guard case .connected = state,
-              let ctrl = controlChar,
-              let p = peripheral else { return }
-        state = .transferring
-        receiveBuffer = Data()
-        expectedBytes = 0
+    // MARK: - Config
+
+    func writeConfig(_ cfg: SensorConfig) {
+        guard let p = peripheral, let c = configChar else { return }
+        config = cfg
+        p.writeValue(cfg.toBytes(), for: c, type: .withResponse)
+    }
+
+    // MARK: - Control commands
+
+    func startCapture()  { writeControl(0x01) }
+    func stopCapture()   { writeControl(0x02) }
+
+    func transferIMU() {
+        xferType = .imu
+        imuSamples = []
+        xferBuffer = Data()
         transferProgress = 0
-        receiveBufferCount = 0
-        expectedByteCount = 0
-        csvData = nil
-        receivedSamples = []
-        p.writeValue(Data([0x01]), for: ctrl, type: .withResponse)
+        writeControl(0x03)
     }
 
-    func clearBuffer() {
-        guard let ctrl = controlChar, let p = peripheral else { return }
-        p.writeValue(Data([0x02]), for: ctrl, type: .withResponse)
+    func transferENV() {
+        xferType = .env
+        envSamples = []
+        xferBuffer = Data()
+        transferProgress = 0
+        writeControl(0x04)
     }
+
+    func clearAll() { writeControl(0x05) }
+
+    private func writeControl(_ byte: UInt8) {
+        guard let p = peripheral, let c = controlChar else { return }
+        p.writeValue(Data([byte]), for: c, type: .withResponse)
+    }
+
+    // MARK: - Data packet parser
 
     private func handleDataPacket(_ data: Data) {
         guard !data.isEmpty else { return }
         switch data[0] {
         case 0xFF:
-            guard data.count >= 5 else { return }
-            let sc = UInt16(data[1]) | (UInt16(data[2]) << 8)
-            let tb = UInt16(data[3]) | (UInt16(data[4]) << 8)
-            expectedBytes = Int(tb)
-            expectedByteCount = expectedBytes
-            sampleCount = Int(sc)
-            receiveBuffer = Data()
-            receiveBuffer.reserveCapacity(expectedBytes)
-            receiveBufferCount = 0
+            guard data.count >= 8 else { return }
+            // Byte 1: data_type  Bytes 2-3: sample_count  Bytes 4-7: total_bytes
+            if data[1] == 0x01 { xferType = .imu }
+            else if data[1] == 0x02 { xferType = .env }
+            xferTotalBytes = Int(leU32(data, 4))
+            xferBuffer = Data()
+            xferBuffer.reserveCapacity(xferTotalBytes)
+            isTransferring = true
+            transferProgress = 0
 
         case 0x01:
+            // Bytes 1-2: sequence  Bytes 3+: payload
             guard data.count > 3 else { return }
-            receiveBuffer.append(data[3...])
-            receiveBufferCount = receiveBuffer.count
-            if expectedBytes > 0 {
-                transferProgress = Double(receiveBuffer.count) / Double(expectedBytes)
+            xferBuffer.append(data.subdata(in: 3..<data.count))
+            if xferTotalBytes > 0 {
+                transferProgress = min(1.0, Double(xferBuffer.count) / Double(xferTotalBytes))
             }
 
         case 0xFE:
             transferProgress = 1.0
-            if receiveBuffer.count == expectedBytes {
-                let samples = parseSamples(receiveBuffer)
-                receivedSamples = samples
-                sampleCount = samples.count
-                csvData = exportCSV(samples)
-                state = .done
-            } else {
-                state = .error("Transfer error: got \(receiveBuffer.count)B, expected \(expectedBytes)B")
+            isTransferring = false
+            switch xferType {
+            case .imu: imuSamples = IMUSample.parseAll(xferBuffer)
+            case .env: envSamples = ENVSample.parseAll(xferBuffer)
             }
+            lastTransferType = xferType
+            transferCount += 1
+            xferBuffer = Data()
 
         default:
             break
         }
     }
 
-    private func handleStatusData(_ data: Data) {
-        guard data.count >= 2 else { return }
-        let count = UInt16(data[0]) | (UInt16(data[1]) << 8)
-        sampleCount = Int(count)
+    // MARK: - Status parser
+
+    private func handleStatus(_ data: Data) {
+        if let s = BoardStatus.parse(data) {
+            boardStatus = s
+        }
+    }
+
+    // MARK: - Cleanup on disconnect
+
+    private func resetOnDisconnect() {
+        isConnected = false
+        isTransferring = false
+        peripheral = nil
+        configChar = nil; controlChar = nil; statusChar = nil; dataChar = nil
+        boardStatus = BoardStatus()
+        negotiatedMTU = 0
+        xferBuffer = Data()
     }
 }
+
+// MARK: - CBCentralManagerDelegate
 
 extension BLEManager: CBCentralManagerDelegate {
     nonisolated func centralManagerDidUpdateState(_ central: CBCentralManager) {
         let on = central.state == .poweredOn
+        MainActor.assumeIsolated { btAvailable = on }
+    }
+
+    nonisolated func centralManager(
+        _ central: CBCentralManager,
+        didDiscover peripheral: CBPeripheral,
+        advertisementData: [String: Any],
+        rssi RSSI: NSNumber
+    ) {
+        let name = peripheral.name
+            ?? advertisementData[CBAdvertisementDataLocalNameKey] as? String
+            ?? "Unknown"
+        let deviceID = peripheral.identifier
+        let rssiVal  = RSSI.intValue
         MainActor.assumeIsolated {
-            btPoweredOn = on
-            if !on { state = .idle }
+            if let idx = discoveredDevices.firstIndex(where: { $0.id == deviceID }) {
+                discoveredDevices[idx].rssi = rssiVal
+            } else {
+                discoveredDevices.append(
+                    DiscoveredDevice(id: deviceID, name: name, rssi: rssiVal, peripheral: peripheral)
+                )
+            }
         }
     }
 
-    nonisolated func centralManager(_ central: CBCentralManager,
-                                    didDiscover peripheral: CBPeripheral,
-                                    advertisementData: [String: Any],
-                                    rssi RSSI: NSNumber) {
+    nonisolated func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
         MainActor.assumeIsolated {
-            central.stopScan()
-            self.peripheral = peripheral
-            peripheral.delegate = self
-            state = .connecting
-            central.connect(peripheral, options: nil)
+            peripheral.discoverServices([.lpService])
         }
     }
 
-    nonisolated func centralManager(_ central: CBCentralManager,
-                                    didConnect peripheral: CBPeripheral) {
-        MainActor.assumeIsolated {
-            peripheral.discoverServices([.sensorService])
-        }
+    nonisolated func centralManager(
+        _ central: CBCentralManager,
+        didDisconnectPeripheral peripheral: CBPeripheral,
+        error: Error?
+    ) {
+        MainActor.assumeIsolated { resetOnDisconnect() }
     }
 
-    nonisolated func centralManager(_ central: CBCentralManager,
-                                    didDisconnectPeripheral peripheral: CBPeripheral,
-                                    error: Error?) {
+    nonisolated func centralManager(
+        _ central: CBCentralManager,
+        didFailToConnect peripheral: CBPeripheral,
+        error: Error?
+    ) {
+        let msg = error?.localizedDescription ?? "unknown error"
         MainActor.assumeIsolated {
-            self.peripheral = nil
-            controlChar = nil
-            statusChar = nil
-            dataChar = nil
-            state = .idle
-        }
-    }
-
-    nonisolated func centralManager(_ central: CBCentralManager,
-                                    didFailToConnect peripheral: CBPeripheral,
-                                    error: Error?) {
-        let msg = error?.localizedDescription ?? "unknown"
-        MainActor.assumeIsolated {
-            state = .error("Failed to connect: \(msg)")
+            errorMessage = "Connect failed: \(msg)"
+            resetOnDisconnect()
         }
     }
 }
 
+// MARK: - CBPeripheralDelegate
+
 extension BLEManager: CBPeripheralDelegate {
-    nonisolated func peripheral(_ peripheral: CBPeripheral,
-                                didDiscoverServices error: Error?) {
+    nonisolated func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
         MainActor.assumeIsolated {
-            guard let services = peripheral.services else { return }
-            for service in services where service.uuid == .sensorService {
-                peripheral.discoverCharacteristics([.control, .status, .data], for: service)
+            for svc in peripheral.services ?? [] where svc.uuid == .lpService {
+                peripheral.discoverCharacteristics(
+                    [.lpConfig, .lpControl, .lpStatus, .lpData], for: svc)
             }
         }
     }
 
-    nonisolated func peripheral(_ peripheral: CBPeripheral,
-                                didDiscoverCharacteristicsFor service: CBService,
-                                error: Error?) {
+    nonisolated func peripheral(
+        _ peripheral: CBPeripheral,
+        didDiscoverCharacteristicsFor service: CBService,
+        error: Error?
+    ) {
         MainActor.assumeIsolated {
             for char in service.characteristics ?? [] {
                 switch char.uuid {
-                case .data:
-                    dataChar = char
-                    peripheral.setNotifyValue(true, for: char)
-                case .status:
+                case .lpConfig:
+                    configChar = char
+                case .lpControl:
+                    controlChar = char
+                case .lpStatus:
                     statusChar = char
                     peripheral.setNotifyValue(true, for: char)
                     peripheral.readValue(for: char)
-                case .control:
-                    controlChar = char
+                case .lpData:
+                    dataChar = char
+                    peripheral.setNotifyValue(true, for: char)
                 default:
                     break
                 }
             }
-            state = .connected
+            // Store negotiated MTU (withoutResponse limit = ATT_MTU - 3)
+            negotiatedMTU = peripheral.maximumWriteValueLength(for: .withoutResponse) + 3
+            isConnected = true
         }
     }
 
-    nonisolated func peripheral(_ peripheral: CBPeripheral,
-                                didUpdateValueFor characteristic: CBCharacteristic,
-                                error: Error?) {
+    nonisolated func peripheral(
+        _ peripheral: CBPeripheral,
+        didUpdateValueFor characteristic: CBCharacteristic,
+        error: Error?
+    ) {
         guard let data = characteristic.value, !data.isEmpty else { return }
         let uuid = characteristic.uuid
         MainActor.assumeIsolated {
             switch uuid {
-            case .data:   handleDataPacket(data)
-            case .status: handleStatusData(data)
-            default:      break
+            case .lpStatus: handleStatus(data)
+            case .lpData:   handleDataPacket(data)
+            default:        break
             }
         }
+    }
+
+    nonisolated func peripheral(
+        _ peripheral: CBPeripheral,
+        didWriteValueFor characteristic: CBCharacteristic,
+        error: Error?
+    ) {
+        guard let err = error else { return }
+        let msg = err.localizedDescription
+        MainActor.assumeIsolated { errorMessage = "Write error: \(msg)" }
     }
 }
